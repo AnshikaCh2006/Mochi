@@ -1,0 +1,9 @@
+node_modules/
+android/
+www/native-bridge.bundle.js
+*.jks
+*.keystore
+*.apk
+*.aab
+.env*
+!.env.example
