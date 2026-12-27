@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="mochi_splash_bg">#FFEAF1</color>
+    <color name="mochi_bar_light">#FFFFFF</color>
+    <color name="mochi_bar_dark">#472535</color>
+</resources>

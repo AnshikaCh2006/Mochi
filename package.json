@@ -15,16 +15,18 @@
     "android:assets": "capacitor-assets generate --android"
   },
   "dependencies": {
-    "@capacitor/core": "^7.0.0",
+    "@capacitor-firebase/authentication": "^7.5.0",
     "@capacitor/android": "^7.0.0",
     "@capacitor/browser": "^7.0.0",
     "@capacitor/clipboard": "^7.0.0",
+    "@capacitor/core": "^7.0.0",
     "@capacitor/filesystem": "^7.0.0",
-    "@capacitor/share": "^7.0.0"
+    "@capacitor/share": "^7.0.0",
+    "firebase": "^11.10.0"
   },
   "devDependencies": {
-    "@capacitor/cli": "^7.0.0",
     "@capacitor/assets": "^3.0.5",
+    "@capacitor/cli": "^7.0.0",
     "esbuild": "^0.25.0"
   }
 }

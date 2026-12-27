@@ -2,6 +2,9 @@
 
 const crypto = require('crypto');
 
+const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'mochi-2f764';
+const FIREBASE_CERTS_URL = 'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+
 const ALLOWED_MEDIA_MIMES = new Set([
   'image/png',
   'image/jpeg',
@@ -13,12 +16,15 @@ const DEFAULT_ORIGINS = [
   'https://localhost',
   'http://localhost',
   'capacitor://localhost',
-  'ionic://localhost'
+  'ionic://localhost',
+  'https://mochi-brown-two.vercel.app'
 ];
 
-// In-memory sliding-window buckets (best-effort per warm serverless instance).
-// For strict global limits across multiple serverless regions, back this with
-// a shared Redis/KV store in your deployment environment.
+// Cached Google public x509 certs for Firebase ID token RS256 verification.
+let cachedCerts = null;
+let certsExpiresAt = 0;
+
+// In-memory sliding-window buckets (per warm serverless instance).
 const rateBuckets = new Map();
 const MAX_BUCKETS = 10000;
 
@@ -112,81 +118,120 @@ function requireServerConfig(res, { requireGemini = true } = {}) {
     sendError(res, 503, 'Server is missing GEMINI_API_KEY configuration.');
     return false;
   }
-  if (!process.env.MOCHI_AUTH_SECRET) {
-    sendError(res, 503, 'Server is missing MOCHI_AUTH_SECRET configuration.');
-    return false;
-  }
   return true;
 }
 
-function timingSafeEqualString(a, b) {
-  const hashA = crypto.createHash('sha256').update(String(a || '')).digest();
-  const hashB = crypto.createHash('sha256').update(String(b || '')).digest();
-  return crypto.timingSafeEqual(hashA, hashB);
-}
-
-function base64UrlEncode(input) {
-  return Buffer.from(input).toString('base64url');
-}
-
 function base64UrlDecode(input) {
-  return Buffer.from(String(input || ''), 'base64url').toString('utf8');
+  return Buffer.from(String(input || ''), 'base64url');
 }
 
-function signToken(subject) {
-  const secret = process.env.MOCHI_AUTH_SECRET;
-  const ttlHours = envInt('MOCHI_TOKEN_TTL_HOURS', 24 * 30, 1, 24 * 90);
-  const nowSec = Math.floor(Date.now() / 1000);
-  const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
-  const payload = base64UrlEncode(JSON.stringify({
-    sub: String(subject || 'member').slice(0, 64),
-    iat: nowSec,
-    exp: nowSec + ttlHours * 3600
-  }));
-  const signature = crypto
-    .createHmac('sha256', secret)
-    .update(header + '.' + payload)
-    .digest('base64url');
-  return {
-    token: header + '.' + payload + '.' + signature,
-    expiresAt: (nowSec + ttlHours * 3600) * 1000
-  };
+async function getFirebasePublicCerts(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && cachedCerts && now < certsExpiresAt) {
+    return cachedCerts;
+  }
+  const response = await fetch(FIREBASE_CERTS_URL);
+  if (!response.ok) {
+    throw new Error('Unable to fetch Firebase public signing certificates.');
+  }
+  const certs = await response.json();
+  const cacheControl = response.headers.get('cache-control') || '';
+  const match = /max-age=(\d+)/i.exec(cacheControl);
+  const maxAgeSec = match ? Math.max(60, Math.min(86400, Number(match[1]))) : 3600;
+  cachedCerts = certs;
+  certsExpiresAt = now + maxAgeSec * 1000;
+  return certs;
 }
 
-function verifyToken(token) {
-  const secret = process.env.MOCHI_AUTH_SECRET;
-  if (!secret || typeof token !== 'string') return null;
+/**
+ * Verifies a Firebase Authentication ID token (RS256 JWT) against Google's
+ * public x509 certificates and validates all required claims.
+ */
+async function verifyFirebaseIdToken(token) {
+  if (typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 3) return null;
-  const [header, payload, signature] = parts;
-  const expected = crypto
-    .createHmac('sha256', secret)
-    .update(header + '.' + payload)
-    .digest('base64url');
-  if (!timingSafeEqualString(signature, expected)) return null;
+
+  const [headerB64, payloadB64, sigB64] = parts;
+  let header;
+  let payload;
   try {
-    const parsed = JSON.parse(base64UrlDecode(payload));
-    const nowSec = Math.floor(Date.now() / 1000);
-    if (!parsed || typeof parsed.sub !== 'string' || !Number.isFinite(parsed.exp)) return null;
-    if (parsed.exp <= nowSec) return null;
-    return parsed;
+    header = JSON.parse(base64UrlDecode(headerB64).toString('utf8'));
+    payload = JSON.parse(base64UrlDecode(payloadB64).toString('utf8'));
   } catch {
     return null;
   }
+
+  if (!header || header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+    return null;
+  }
+
+  let certs = await getFirebasePublicCerts(false);
+  let cert = certs[header.kid];
+  if (!cert) {
+    certs = await getFirebasePublicCerts(true);
+    cert = certs[header.kid];
+  }
+  if (!cert) return null;
+
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(headerB64 + '.' + payloadB64);
+  verifier.end();
+  const signature = base64UrlDecode(sigB64);
+  if (!verifier.verify(cert, signature)) {
+    return null;
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expectedIssuer = 'https://securetoken.google.com/' + FIREBASE_PROJECT_ID;
+  if (!payload || typeof payload !== 'object') return null;
+  if (payload.aud !== FIREBASE_PROJECT_ID) return null;
+  if (payload.iss !== expectedIssuer) return null;
+  if (typeof payload.sub !== 'string' || !payload.sub.trim() || payload.sub.length > 128) return null;
+  if (!Number.isFinite(payload.exp) || payload.exp <= nowSec) return null;
+  if (!Number.isFinite(payload.iat) || payload.iat > nowSec + 300) return null;
+  if (Number.isFinite(payload.auth_time) && payload.auth_time > nowSec + 300) return null;
+
+  return {
+    uid: payload.sub,
+    email: typeof payload.email === 'string' ? payload.email : '',
+    name: typeof payload.name === 'string' ? payload.name : '',
+    emailVerified: payload.email_verified === true,
+    provider: payload.firebase?.sign_in_provider || 'unknown',
+    exp: payload.exp
+  };
 }
 
-function requireAuth(req, res) {
+async function requireAuth(req, res, { requireVerifiedEmail = true } = {}) {
   const authHeader = req.headers.authorization || '';
   if (!authHeader.startsWith('Bearer ')) {
-    sendError(res, 401, 'Sign in required. Please connect in Settings.');
+    sendError(res, 401, 'Please sign in to continue.');
     return null;
   }
   const token = authHeader.slice(7).trim();
-  const session = verifyToken(token);
+  if (!token) {
+    sendError(res, 401, 'Please sign in to continue.');
+    return null;
+  }
+
+  let session;
+  try {
+    session = await verifyFirebaseIdToken(token);
+  } catch {
+    sendError(res, 503, 'Could not verify authentication right now. Please retry.');
+    return null;
+  }
+
   if (!session) {
     sendError(res, 401, 'Your session expired or is invalid. Please sign in again.');
     return null;
   }
+
+  if (requireVerifiedEmail && !session.emailVerified && process.env.MOCHI_ALLOW_UNVERIFIED_EMAIL !== 'true') {
+    sendError(res, 403, 'Please verify your email address before using Mochi AI.');
+    return null;
+  }
+
   return session;
 }
 
@@ -277,6 +322,7 @@ function isSafeGeminiModel(name) {
 }
 
 module.exports = {
+  FIREBASE_PROJECT_ID,
   ALLOWED_MEDIA_MIMES,
   envInt,
   applyCors,
@@ -286,9 +332,7 @@ module.exports = {
   getClientIp,
   checkRateLimit,
   requireServerConfig,
-  timingSafeEqualString,
-  signToken,
-  verifyToken,
+  verifyFirebaseIdToken,
   requireAuth,
   readJsonBody,
   isSafeGeminiModel

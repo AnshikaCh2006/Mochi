@@ -20,11 +20,11 @@ module.exports = async function handler(req, res) {
 
   if (!requireServerConfig(res, { requireGemini: true })) return;
 
-  const session = requireAuth(req, res);
+  const session = await requireAuth(req, res, { requireVerifiedEmail: true });
   if (!session) return;
 
   const rate = checkRateLimit(
-    'models:' + session.sub,
+    'models:uid:' + session.uid,
     envInt('MOCHI_MODELS_RATE_LIMIT_PER_MIN', 30, 1, 300),
     60 * 1000
   );

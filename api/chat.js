@@ -105,14 +105,14 @@ module.exports = async function handler(req, res) {
 
   if (!requireServerConfig(res, { requireGemini: true })) return;
 
-  const session = requireAuth(req, res);
+  const session = await requireAuth(req, res, { requireVerifiedEmail: true });
   if (!session) return;
 
   const ip = getClientIp(req);
   const perMin = envInt('MOCHI_RATE_LIMIT_PER_MIN', 20, 1, 200);
   const perDay = envInt('MOCHI_DAILY_LIMIT', 200, 1, 10000);
 
-  const userMinRate = checkRateLimit('chat:min:user:' + session.sub, perMin, 60 * 1000);
+  const userMinRate = checkRateLimit('chat:min:uid:' + session.uid, perMin, 60 * 1000);
   if (!userMinRate.allowed) {
     res.setHeader('Retry-After', String(userMinRate.retryAfterSec));
     return sendError(res, 429, 'Rate limit exceeded. Please wait a moment and try again.');
@@ -124,7 +124,7 @@ module.exports = async function handler(req, res) {
     return sendError(res, 429, 'Too many requests from this network. Please wait a moment.');
   }
 
-  const dailyRate = checkRateLimit('chat:day:user:' + session.sub, perDay, 24 * 60 * 60 * 1000);
+  const dailyRate = checkRateLimit('chat:day:uid:' + session.uid, perDay, 24 * 60 * 60 * 1000);
   if (!dailyRate.allowed) {
     res.setHeader('Retry-After', String(dailyRate.retryAfterSec));
     return sendError(res, 429, 'Daily message quota reached for this account.');
